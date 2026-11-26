@@ -1,4 +1,7 @@
 {
+  "2.2.0": {
+    "en": "Gateways that change IP address now reconnect automatically. Multi-gang modules (double switches/outlets) get one Homey device per channel. Fixed inverted color temperature, blind stop opening a closed blind, thermostat Auto shown as Off and Zigbee battery percentage. Blinds no longer jump while moving, thermostats use the device's own limits, color lights get a color/white mode, and pairing keys are kept so a gateway can be re-added without resetting HomeKit."
+  },
   "2.1.1": {
     "en": "More reliable gateway connection: one HomeKit session per gateway, no leaked sockets, and lost connections are detected and recovered faster. Devices now show why they are unavailable. Clearer pairing errors (M2 Error 6, M4 Error 2), one automatic retry on -70402 write errors, and thermostat write errors are no longer hidden."
   }

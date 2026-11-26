@@ -139,8 +139,11 @@ class WirelessSwitchZigbeeDevice extends ZigBeeDevice {
         report: 'batteryPercentageRemaining',
         reportParser: value => {
           if (typeof value === 'number') {
-            // Zigbee standard reports 0-200 (half percentages)
-            const percentage = value > 100 ? Math.round(value / 2) : Math.round(value);
+            // ZCL batteryPercentageRemaining is ALWAYS 0-200 (0.5% units). The old
+            // `value > 100 ? value / 2 : value` heuristic showed e.g. 100 (= 50%) as 100%.
+            // 255 means "invalid/unknown".
+            if (value === 255) return null;
+            const percentage = Math.round(value / 2);
             const clamped = Math.min(100, Math.max(0, percentage));
             this.log(`[Zigbee Battery] Remaining: ${clamped}%`);
 
@@ -202,12 +205,20 @@ class WirelessSwitchZigbeeDevice extends ZigBeeDevice {
           this.log('[Zigbee Command] Received move:', JSON.stringify(payload));
           const isUp = payload && (payload.moveMode === 'up' || payload.moveMode === 0);
           const button = isUp ? '1' : '2';
+          this._heldButton = button; // remembered so "release" fires only for this button
           this.triggerButtonFlow(button, 'long');
         },
         onStop: () => {
           this.log('[Zigbee Command] Received stop (Button released)');
-          this.triggerButtonFlow('1', 'release');
-          this.triggerButtonFlow('2', 'release');
+          const held = this._heldButton;
+          this._heldButton = null;
+          if (held) {
+            this.triggerButtonFlow(held, 'release');
+          } else {
+            // Stop without a preceding move (unknown which button) — keep the old behaviour.
+            this.triggerButtonFlow('1', 'release');
+            this.triggerButtonFlow('2', 'release');
+          }
         },
         onStep: payload => {
           this.log('[Zigbee Command] Received step:', JSON.stringify(payload));
@@ -247,6 +258,13 @@ class WirelessSwitchZigbeeDevice extends ZigBeeDevice {
    * @param {string} button - '1' for Top (ON), '2' for Bottom (OFF)
    */
   handleButtonClick(button) {
+    // Double-press detection costs ~350 ms latency on every single press. Users who only use
+    // single presses can switch it off in the device settings for an instant response.
+    if (this.getSetting('double_press') === false) {
+      this.triggerButtonFlow(button, 'single');
+      return;
+    }
+
     const now = Date.now();
     const lastClick = this.lastClickTimestamps[button] || 0;
     const diff = now - lastClick;

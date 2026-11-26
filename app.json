@@ -5,11 +5,21 @@
   "description": {
     "en": "Local Apple HomeKit integration and Direct Zigbee 3.0 control for Legrand Gateways and Devices"
   },
-  "version": "2.1.1",
+  "version": "2.2.0",
   "compatibility": ">=5.0.0",
+  "platforms": [
+    "local"
+  ],
   "author": {
     "name": "Guray Kircuvaloglu"
   },
+  "homepage": "https://github.com/kircuvaloglu/legrand-homekit-homey",
+  "support": "https://github.com/kircuvaloglu/legrand-homekit-homey/issues",
+  "bugs": {
+    "url": "https://github.com/kircuvaloglu/legrand-homekit-homey/issues"
+  },
+  "source": "https://github.com/kircuvaloglu/legrand-homekit-homey",
+  "homeyCommunityTopicId": 155017,
   "brand": "legrand",
   "brandColor": "#e11a22",
   "category": [
@@ -33,7 +43,8 @@
       "mdns-sd": {
         "name": "hap",
         "protocol": "tcp"
-      }
+      },
+      "id": "{{txt.id}}"
     }
   },
   "drivers": [
@@ -47,6 +58,7 @@
         "light_hue",
         "light_saturation",
         "light_temperature",
+        "light_mode",
         "windowcoverings_set",
         "windowcoverings_state",
         "measure_temperature",
@@ -526,7 +538,20 @@
       "images": {
         "small": "./drivers/wireless_switch_zigbee/assets/images/small.png",
         "large": "./drivers/wireless_switch_zigbee/assets/images/large.png"
-      }
+      },
+      "settings": [
+        {
+          "id": "double_press",
+          "type": "checkbox",
+          "value": true,
+          "label": {
+            "en": "Detect double press"
+          },
+          "hint": {
+            "en": "When enabled, a single press is reported ~350 ms later so a double press can be recognised. Disable it if you only use single presses, for instant response."
+          }
+        }
+      ]
     }
   ],
   "flow": {
@@ -537,7 +562,7 @@
           "en": "A button was pressed"
         },
         "titleFormatted": {
-          "en": "Button [[button]] was [[action]] pressed"
+          "en": "[[button]] — [[action]]"
         },
         "description": {
           "en": "Triggered when a Legrand wireless switch button is pressed"
@@ -652,17 +677,11 @@
       }
     ]
   },
-  "support": "https://community.homey.app/t/app-test-legrand-with-homekit-local-legrand-gateways-bticino-smarther-thermostats/155017",
-  "source": "https://github.com/kircuvaloglu/legrand-homekit-homey",
-  "bugs": {
-    "url": "https://github.com/kircuvaloglu/legrand-homekit-homey/issues"
-  },
   "contributing": {
     "donate": {
       "paypal": {
         "username": "GurayKircuvaloglu"
       }
     }
-  },
-  "homeyCommunityTopicId": 155017
+  }
 }

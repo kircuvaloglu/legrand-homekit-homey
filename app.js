@@ -674,6 +674,7 @@ class HAPGatewayConnection {
 
     this.client = null;
     this.subscribedCharacteristics = new Set(); // Set of "aid.iid" strings
+    this.subscriptionRefs = new Map(); // "aid.iid" -> number of devices using it
     this.isConnected = false;
     this.isConnecting = false;
     this.stopped = false;
@@ -703,7 +704,7 @@ class HAPGatewayConnection {
     // Event listener for push notifications from Legrand Gateway
     client.on('event', (eventData) => {
       if (this.client !== client) return;
-      this.app.log(`[HAP Event ${this.gatewayId}] Received event:`, eventData);
+      dbg(`[HAP Event ${this.gatewayId}] Received event:`, JSON.stringify(eventData));
       // eventData contains: { characteristics: [{ aid, iid, value }] }
       this.app.onHAPEvent(this.gatewayId, eventData);
     });
@@ -743,8 +744,8 @@ class HAPGatewayConnection {
       this.consecutiveFailures = 0;
       this.connectedAt = Date.now();
       this.accessories = accessories; // Cache accessories for immediate device-level initial sync
-      this.app.log(`[HAP Connection ${this.gatewayId}] Connected, ${accessories?.length || 0} accessories.`);
-      diag(`[CONN ${this.gatewayId}] connected to ${this.ip}:${this.port}, ${accessories?.length || 0} accessories, ${this.subscribedCharacteristics.size} subscriptions wanted`);
+      this.app.log(`[HAP Connection ${this.gatewayId}] Connected, ${Array.isArray(accessories) ? accessories.length : 0} accessories.`);
+      diag(`[CONN ${this.gatewayId}] connected to ${this.ip}:${this.port}, ${Array.isArray(accessories) ? accessories.length : 0} accessories, ${this.subscribedCharacteristics.size} subscriptions wanted`);
 
       // Start ping heartbeat
       this.startHeartbeat();
@@ -915,9 +916,14 @@ class HAPGatewayConnection {
     }
   }
 
+  // Subscriptions are reference-counted: channels of one multi-gang accessory share
+  // characteristics (e.g. battery, buttons), so deleting one channel must not drop them
+  // for the others.
   addSubscription(aid, iid) {
     const key = `${aid}.${iid}`;
-    if (!this.subscribedCharacteristics.has(key)) {
+    const count = this.subscriptionRefs.get(key) || 0;
+    this.subscriptionRefs.set(key, count + 1);
+    if (count === 0) {
       this.subscribedCharacteristics.add(key);
       // While disconnected, connect() performs one authoritative syncSubscriptions().
       // Triggering here too caused duplicate subscribe PUTs at startup.
@@ -929,10 +935,16 @@ class HAPGatewayConnection {
 
   removeSubscription(aid, iid) {
     const key = `${aid}.${iid}`;
-    if (this.subscribedCharacteristics.has(key)) {
-      this.subscribedCharacteristics.delete(key);
-      this.triggerSubscriptionSync();
+    const count = this.subscriptionRefs.get(key) || 0;
+    if (count > 1) {
+      this.subscriptionRefs.set(key, count - 1);
+      return;
     }
+    this.subscriptionRefs.delete(key);
+    // hap-controller 0.7.4 cannot unsubscribe single characteristics (its
+    // unsubscribeCharacteristics() skips subscribed ids), so this takes effect on the next
+    // (re)connect; until then stale events are ignored by the dispatcher.
+    this.subscribedCharacteristics.delete(key);
   }
 
   triggerSubscriptionSync() {
@@ -990,7 +1002,7 @@ class HAPGatewayConnection {
       throw new Error(this.unavailableMessage || `Not connected to HAP Gateway ${this.gatewayId}`);
     }
 
-    this.app.log(`[HAP Write] ${this.gatewayId} -> aid=${aid} iid=${iid} value=${JSON.stringify(value)}`);
+    dbg(`[HAP Write] ${this.gatewayId} -> aid=${aid} iid=${iid} value=${JSON.stringify(value)}`);
 
     return new Promise((resolve, reject) => {
       this.enqueueWrite({ aid: Number(aid), iid: Number(iid), value, resolve, reject, retried: false });
@@ -1033,7 +1045,7 @@ class HAPGatewayConnection {
       return;
     }
 
-    this.app.log(`[${new Date().toISOString()}] [HAP Connection ${this.gatewayId}] Flushing write queue with ${queueToProcess.length} commands`);
+    dbg(`[${new Date().toISOString()}] [HAP Connection ${this.gatewayId}] Flushing write queue with ${queueToProcess.length} commands`);
 
     const characteristicsObj = {};
     for (const item of queueToProcess) {
@@ -1228,9 +1240,22 @@ class LegrandHomeKitApp extends Homey.App {
       const devices = driver.getDevices();
       this.log(`Found ${devices.length} existing devices.`);
 
+      const saved = this.getSavedPairings();
       for (const device of devices) {
         const store = device.getStore();
         if (store && store.gatewayId && store.ip && store.port && store.pairingData) {
+          // One-time migration: back up pairings of devices added before the backup existed
+          const key = String(store.gatewayId).toLowerCase();
+          if (!saved[key]) {
+            let pd = store.pairingData;
+            if (typeof pd === 'string') {
+              try { pd = JSON.parse(pd); } catch (e) { pd = null; }
+            }
+            if (pd) {
+              this.savePairing(key, { ip: store.ip, port: store.port, hapId: store.hapId, pairingData: pd });
+              saved[key] = true;
+            }
+          }
           this.getGatewayConnection(
             store.gatewayId,
             store.ip,
@@ -1312,16 +1337,82 @@ class LegrandHomeKitApp extends Homey.App {
       device.setStoreValue('ip', ip).catch(this.error);
       device.setStoreValue('port', port).catch(this.error);
     }
+    const all = this.getSavedPairings();
+    const key = String(gatewayId).toLowerCase();
+    if (all[key]) {
+      all[key].ip = ip;
+      all[key].port = port;
+      this.homey.settings.set('hapPairings', all);
+    }
+  }
+
+  // --- HomeKit pairing backup -------------------------------------------------------------
+  // The long-term pairing keys used to live ONLY in device stores. Deleting every device of a
+  // gateway therefore lost the keys while the accessory still considered itself paired to
+  // Homey, so re-adding failed ("M2: Error 6") until HomeKit was reset on the gateway.
+  // Keeping a copy in app settings lets the pairing flow reuse it.
+
+  getSavedPairings() {
+    const all = this.homey.settings.get('hapPairings');
+    return all && typeof all === 'object' ? all : {};
+  }
+
+  savePairing(gatewayId, { ip, port, hapId, pairingData }) {
+    if (!gatewayId || !pairingData) return;
+    const all = this.getSavedPairings();
+    all[String(gatewayId).toLowerCase()] = {
+      ip, port, hapId: hapId || null, pairingData, savedAt: Date.now(),
+    };
+    this.homey.settings.set('hapPairings', all);
+  }
+
+  forgetPairing(gatewayId) {
+    const all = this.getSavedPairings();
+    const key = String(gatewayId).toLowerCase();
+    if (all[key]) {
+      delete all[key];
+      this.homey.settings.set('hapPairings', all);
+      this.log(`Forgot saved HomeKit pairing for ${key}.`);
+    }
+  }
+
+  isHapDebug() {
+    return HAP_DEBUG;
+  }
+
+  /**
+   * Called when a device is deleted. If no other Homey device uses that gateway any more,
+   * close its connection instead of keeping a HAP session (one of the gateway's few slots)
+   * and its event stream open forever. The pairing backup is kept, so the gateway can be
+   * re-added without its PIN.
+   */
+  releaseGatewayIfUnused(gatewayId, deletedDevice) {
+    if (!gatewayId) return;
+    const key = String(gatewayId).toLowerCase();
+    const remaining = this.getGatewayDevices(key).filter(d => d !== deletedDevice);
+    if (remaining.length > 0) return;
+    const conn = this.gateways.get(key);
+    if (!conn) return;
+    this.log(`Last device of gateway ${key} removed — closing its HAP connection.`);
+    diag(`[CONN ${key}] released (no devices left)`);
+    try {
+      conn.destroy();
+    } catch (err) {
+      this.error(`Error closing connection ${key}:`, err.message);
+    }
+    this.gateways.delete(key);
   }
 
   setGatewayDevicesUnavailable(gatewayId, message) {
     for (const device of this.getGatewayDevices(gatewayId)) {
+      device._isAvailableFlag = false;
       device.setUnavailable(message).catch(this.error);
     }
   }
 
   setGatewayDevicesAvailable(gatewayId) {
     for (const device of this.getGatewayDevices(gatewayId)) {
+      device._isAvailableFlag = true;
       device.setAvailable().catch(this.error);
     }
   }
@@ -1336,22 +1427,18 @@ class LegrandHomeKitApp extends Homey.App {
       this.log(`[Initial Sync] Starting sync for gateway ${gatewayId} with ${devices.length} devices...`);
 
       for (const acc of accessories) {
-        const targetDevice = devices.find(d => {
+        // Multi-channel modules have one Homey device per service under the same aid
+        const targetDevices = devices.filter(d => {
           const store = d.getStore();
           return store && store.gatewayId &&
                  String(store.gatewayId).toLowerCase() === gatewayId.toLowerCase() &&
                  Number(store.aid) === Number(acc.aid);
         });
 
-        if (targetDevice && acc.services) {
-          this.log(`[Initial Sync] Syncing state for ${targetDevice.getName()} (AID: ${acc.aid})`);
-          for (const service of acc.services) {
-            if (service.characteristics) {
-              for (const c of service.characteristics) {
-                targetDevice.onHAPEvent(c.iid, c.value);
-              }
-            }
-          }
+        if (!acc.services) continue;
+        for (const targetDevice of targetDevices) {
+          // syncInitialState also applies accessory metadata (temperature limits, valid modes)
+          targetDevice.syncInitialState([acc]);
         }
       }
     } catch (err) {
@@ -1389,18 +1476,21 @@ class LegrandHomeKitApp extends Homey.App {
           }
         }
 
-        // Find the specific Homey device representing this physical accessory
-        const targetDevice = devices.find(d => {
+        // All Homey devices for this accessory: multi-channel modules have one device per
+        // service under the same aid. Each device ignores iids that are not in its own charMap.
+        const targetDevices = devices.filter(d => {
           const store = d.getStore();
           return store && store.gatewayId &&
                  String(store.gatewayId).toLowerCase() === gatewayId.toLowerCase() &&
                  Number(store.aid) === Number(charUpdate.aid);
         });
 
-        if (targetDevice) {
-          this.log(`[HAP Dispatcher] Dispatching event to ${targetDevice.getName()} (AID: ${charUpdate.aid}, IID: ${charUpdate.iid}) -> ${charUpdate.value}`);
-          diag(`[DISPATCH ${gatewayId}] ${charUpdate.aid}.${charUpdate.iid}=${JSON.stringify(charUpdate.value)} -> ${targetDevice.getName()}`);
-          targetDevice.onHAPEvent(charUpdate.iid, charUpdate.value, true);
+        if (targetDevices.length > 0) {
+          for (const targetDevice of targetDevices) {
+            dbg(`[HAP Dispatcher] Dispatching event to ${targetDevice.getName()} (AID: ${charUpdate.aid}, IID: ${charUpdate.iid}) -> ${charUpdate.value}`);
+            diag(`[DISPATCH ${gatewayId}] ${charUpdate.aid}.${charUpdate.iid}=${JSON.stringify(charUpdate.value)} -> ${targetDevice.getName()}`);
+            targetDevice.onHAPEvent(charUpdate.iid, charUpdate.value, true);
+          }
         } else {
           diag(`[DISPATCH ${gatewayId}] ${charUpdate.aid}.${charUpdate.iid}=${JSON.stringify(charUpdate.value)} NO DEVICE for aid ${charUpdate.aid}`);
         }

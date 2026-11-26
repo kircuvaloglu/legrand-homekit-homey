@@ -48,6 +48,22 @@ function normalizePIN(raw) {
 }
 
 /**
+ * HAP device id (TXT record "id", e.g. "aa:bb:cc:dd:ee:ff") of an already-paired accessory.
+ * Taken from the device store when present, otherwise derived from the pairing keys
+ * (AccessoryPairingID is the hex-encoded device id) — this also covers devices paired
+ * before the store had a hapId field.
+ */
+function hapIdOf(storeHapId, pairingData) {
+  if (storeHapId) return String(storeHapId).toLowerCase();
+  if (pairingData && pairingData.AccessoryPairingID) {
+    try {
+      return Buffer.from(pairingData.AccessoryPairingID, 'hex').toString('utf8').toLowerCase();
+    } catch (e) { /* best effort */ }
+  }
+  return null;
+}
+
+/**
  * Translate HAP pair-setup TLV errors ("M2: Error: 6", "M4: Error: 2", ...) into actionable text.
  */
 function describePairSetupError(err) {
@@ -82,6 +98,60 @@ function describePairSetupError(err) {
   return msg || 'Pairing failed. Please check your PIN code and try again.';
 }
 
+function txtIdOf(svc) {
+  const t = svc && svc.txt;
+  return t && t.id ? String(t.id).toLowerCase() : null;
+}
+
+function hasType(obj, uuidPrefix) {
+  return !!(obj && obj.type && String(obj.type).toUpperCase().includes(uuidPrefix));
+}
+
+function shortTypeOf(c) {
+  return String(c.type).split('-')[0].replace(/^0+/, '').toLowerCase();
+}
+
+function isButtonService(s) {
+  return hasType(s, '00000089'); // Stateless Programmable Switch
+}
+
+/** Kind of a controllable ("primary") HAP service, or null. */
+function primaryKindOf(s) {
+  if (hasType(s, '00000043')) return 'light';      // Lightbulb
+  if (hasType(s, '00000047')) return 'socket';     // Outlet
+  if (hasType(s, '00000049')) return 'switch';     // Switch
+  if (hasType(s, '0000008C')) return 'blinds';     // Window Covering
+  if (hasType(s, '0000004A')) return 'thermostat'; // Thermostat
+  if (hasType(s, '000000BC')) return 'thermostat'; // HeaterCooler
+  return null;
+}
+
+/** Homey class + capabilities for one channel service. */
+function describeService(s, allServices) {
+  const chars = s.characteristics || [];
+  const has = (prefix) => chars.some(c => hasType(c, prefix));
+  switch (primaryKindOf(s)) {
+    case 'light': {
+      const capabilities = ['onoff'];
+      if (has('00000008')) capabilities.push('dim');
+      if (has('00000013') && has('0000002F')) capabilities.push('light_hue', 'light_saturation');
+      if (has('000000CE')) capabilities.push('light_temperature');
+      // Lights with both color and white temperature need light_mode so Homey's UI can switch
+      if (capabilities.includes('light_hue') && capabilities.includes('light_temperature')) capabilities.push('light_mode');
+      return { deviceClass: 'light', capabilities };
+    }
+    case 'socket': return { deviceClass: 'socket', capabilities: ['onoff'] };
+    case 'switch': return { deviceClass: 'switch', capabilities: ['onoff'] };
+    case 'blinds': return { deviceClass: 'blinds', capabilities: ['windowcoverings_set', 'windowcoverings_state'] };
+    case 'thermostat': {
+      const capabilities = ['measure_temperature', 'target_temperature', 'thermostat_mode'];
+      if (allServices.some(srv => hasType(srv, '00000082'))) capabilities.push('measure_humidity');
+      return { deviceClass: 'thermostat', capabilities };
+    }
+    default: return { deviceClass: 'sensor', capabilities: [] }; // Stateless Programmable Switch
+  }
+}
+
 class LegrandDeviceDriver extends Homey.Driver {
   async onInit() {
     this.log('Legrand Device Driver initialized.');
@@ -93,28 +163,65 @@ class LegrandDeviceDriver extends Homey.Driver {
 
     // STEP 1: login_credentials template — username = IP (optional), password = HomeKit PIN
     session.setHandler('login', async ({ username, password }) => {
-      // Find existing pairing data from existing devices if any
       const existingDevices = this.getDevices();
-      let cachedPairingData = null;
-      let cachedIp = null;
-      let cachedPort = null;
-      let cachedGatewayId = null;
 
+      // Collect EVERY already-paired accessory (one entry per gateway). Previously only the
+      // first device's pairing was looked at, so a second gateway/thermostat was never found.
+      const pairedGateways = [];
       for (const d of existingDevices) {
         const store = d.getStore();
-        if (store && store.pairingData) {
-          try {
-            cachedPairingData = JSON.parse(store.pairingData);
-            cachedIp = store.ip;
-            cachedPort = store.port;
-            cachedGatewayId = store.gatewayId;
-            break;
-          } catch (e) {}
+        if (!store || !store.pairingData || !store.gatewayId) continue;
+        if (pairedGateways.some(g => g.gatewayId === store.gatewayId)) continue;
+        let pd = store.pairingData;
+        if (typeof pd === 'string') {
+          try { pd = JSON.parse(pd); } catch (e) { continue; }
         }
+        pairedGateways.push({
+          gatewayId: store.gatewayId,
+          ip: store.ip,
+          port: store.port,
+          pairingData: pd,
+          hapId: hapIdOf(store.hapId, pd),
+          source: 'device',
+        });
+      }
+      // Pairings kept in the app's backup — e.g. all devices of a gateway were deleted but the
+      // accessory is still paired to Homey. Device stores win when both exist.
+      const saved = this.homey.app.getSavedPairings();
+      for (const id of Object.keys(saved)) {
+        const s = saved[id];
+        if (!s || !s.pairingData || pairedGateways.some(g => g.gatewayId === id)) continue;
+        pairedGateways.push({
+          gatewayId: id,
+          ip: s.ip,
+          port: s.port,
+          pairingData: s.pairingData,
+          hapId: hapIdOf(s.hapId, s.pairingData),
+          source: 'settings',
+        });
       }
 
-      // Always parse the PIN when one is given: it is needed to pair a second accessory
-      // (e.g. a Smarther thermostat next to an already paired gateway).
+      const findPaired = ({ gatewayId, hapId }) => pairedGateways.find(g =>
+        (gatewayId && g.gatewayId === gatewayId) || (hapId && g.hapId && g.hapId === hapId));
+
+      // Reuse an existing pairing (no pairSetup). When the accessory was found at a new
+      // address (DHCP change), keep its original gatewayId so device ids stay stable,
+      // but connect to the new address.
+      const reuse = (g, reason, addr) => {
+        const ip = (addr && addr.ip) || g.ip;
+        const port = (addr && addr.port) || g.port;
+        selectedGateway = { id: g.gatewayId, ip, port, hapId: g.hapId || null, source: g.source };
+        pairingData = g.pairingData;
+        this.log(`Reusing existing pairing for ${g.gatewayId} (${reason}). Bypassing pairSetup.`);
+        const conn = this.homey.app.getGatewayConnection(g.gatewayId, ip, port, g.pairingData);
+        if (conn && (conn.ip !== ip || conn.port !== port)) {
+          conn.updateAddress(ip, port);
+        }
+        return true;
+      };
+
+      // Always parse the PIN when the user provides one, so a SECOND independent
+      // accessory (e.g. a Smarther next to an already-paired gateway) can be paired.
       let pin = null;
       if (password && String(password).trim()) {
         try {
@@ -123,7 +230,7 @@ class LegrandDeviceDriver extends Homey.Driver {
           throw new Error('Please enter your 8-digit HomeKit PIN code (e.g. 123-45-678).');
         }
       }
-      if (!cachedPairingData && !pin) {
+      if (pairedGateways.length === 0 && !pin) {
         throw new Error('Please enter your 8-digit HomeKit PIN code (e.g. 123-45-678).');
       }
 
@@ -138,21 +245,33 @@ class LegrandDeviceDriver extends Homey.Driver {
         manualPort = parts[1] ? parseInt(parts[1], 10) : null;
       }
 
-      const hasCachedPairing = !!(cachedGatewayId && cachedPairingData);
-
-      if (hasCachedPairing && !manualIp && !pin) {
-        // No PIN and no IP: the user just wants more accessories from the paired gateway.
-        // (With a PIN we scan first — the user may be adding a second accessory, e.g. a Smarther.)
-        selectedGateway = { id: cachedGatewayId, ip: cachedIp, port: cachedPort };
-        pairingData = cachedPairingData;
-        this.log('Reusing pairing data of already paired devices.');
-        return true;
+      // No PIN and no IP: the user only wants to add more devices from an already-paired
+      // accessory — skip the network scan entirely.
+      if (!pin && !manualIp) {
+        return reuse(pairedGateways[0], 'no PIN entered');
       }
 
       this.log('Scanning local network for HomeKit (_hap._tcp) services...');
 
-      // --- mDNS Discovery via bonjour-service ---
+      // --- mDNS Discovery: bonjour-service scan, merged with Homey's own discovery cache ---
+      // (Homey's cache also covers networks where the bonjour scan sees nothing.)
       const services = await discoverHapServices(5000);
+      try {
+        const results = this.homey.discovery.getStrategy('legrand_gateway').getDiscoveryResults();
+        for (const r of Object.values(results || {})) {
+          if (!r || !r.address || !r.port) continue;
+          if (services.some(s => (s.ip === r.address || s.host === r.host) && s.port === r.port)) continue;
+          services.push({
+            name: r.name || r.host || r.address,
+            host: r.host || r.address,
+            ip: /^\d+\.\d+\.\d+\.\d+$/.test(r.address) ? r.address : null,
+            port: r.port,
+            txt: r.txt || {},
+          });
+        }
+      } catch (err) {
+        this.log('Homey discovery cache not available:', err.message);
+      }
       this.log(`Found ${services.length} _hap._tcp service(s) on the network:`);
       services.forEach(s => this.log(`  → ${s.name} @ ${s.ip || s.host}:${s.port} (host: ${s.host})`));
 
@@ -160,11 +279,7 @@ class LegrandDeviceDriver extends Homey.Driver {
       let port = null;
       let gatewayId = null;
       let hapTxtId = null; // HAP TXT record "id" — enables IP-change tracking via mDNS discovery
-
-      const txtIdOf = (svc) => {
-        const t = svc && svc.txt;
-        return t && t.id ? String(t.id).toLowerCase() : null;
-      };
+      let autoPicked = false;
 
       if (manualIp && manualPort) {
         // User provided exact IP:PORT — use it directly
@@ -191,37 +306,20 @@ class LegrandDeviceDriver extends Homey.Driver {
           this.log(`No mDNS match for ${manualIp}, defaulting to port ${port}`);
         }
       } else {
-        // No manual IP — Auto-detect only unpaired HAP services to support secondary accessories like Smarther Thermostat
-        const pairedGatewayIds = new Set(
-          existingDevices
-            .map(d => d.getStore() && d.getStore().gatewayId)
-            .filter(Boolean)
-        );
-
-        // HAP ids of accessories we already hold keys for (survives IP changes, unlike gatewayId)
-        const pairedHapIds = new Set();
-        for (const d of existingDevices) {
-          const store = d.getStore() || {};
-          if (store.hapId) pairedHapIds.add(String(store.hapId).toLowerCase());
-          try {
-            const pd = typeof store.pairingData === 'string' ? JSON.parse(store.pairingData) : store.pairingData;
-            if (pd && pd.AccessoryPairingID) {
-              pairedHapIds.add(Buffer.from(pd.AccessoryPairingID, 'hex').toString('utf8').toLowerCase());
-            }
-          } catch (e) { /* best effort */ }
-        }
-
+        // PIN entered, no IP — auto-detect an UNPAIRED HAP accessory. Paired ones are excluded
+        // by address AND by HAP id, so a gateway whose IP changed (DHCP) is not mistaken for
+        // a new accessory (which would make pairSetup fail with "M2: Error 6").
         const unpairedServices = services.filter(s => {
-          const serviceIp = s.ip || s.host.replace(/\.local\.?$/, '');
-          const servicePort = s.port;
-          const mdnsId = `mdns:${serviceIp.replace(/\./g, '_')}:${servicePort}`;
-          const manualId = `manual:${serviceIp.replace(/\./g, '_')}:${servicePort}`;
-          const txtId = txtIdOf(s);
-          if (txtId && pairedHapIds.has(txtId)) return false;
-          // With an existing pairing, only consider accessories that advertise "not paired" (sf=1),
-          // otherwise our own (already paired) gateway would be offered again.
-          if (hasCachedPairing && String((s.txt && s.txt.sf) || '') !== '1') return false;
-          return !pairedGatewayIds.has(mdnsId) && !pairedGatewayIds.has(manualId);
+          const serviceIp = s.ip || String(s.host || '').replace(/\.local\.?$/, '');
+          const mdnsId = `mdns:${serviceIp.replace(/\./g, '_')}:${s.port}`;
+          const manualId = `manual:${serviceIp.replace(/\./g, '_')}:${s.port}`;
+          if (findPaired({ gatewayId: mdnsId }) || findPaired({ gatewayId: manualId }) || findPaired({ hapId: txtIdOf(s) })) {
+            return false;
+          }
+          // With an existing pairing, only consider accessories that advertise "not paired"
+          // (TXT sf=1); otherwise our own, already paired gateway would be offered again.
+          if (pairedGateways.length > 0 && String((s.txt && s.txt.sf) || '') !== '1') return false;
+          return true;
         });
 
         const legrandKeywords = ['legrand', 'bticino', 'netatmo', 'gateway', 'thermostat', 'termostat', 'smarther'];
@@ -235,15 +333,21 @@ class LegrandDeviceDriver extends Homey.Driver {
         // Sonos, ...) would try the Legrand PIN against the wrong device.
         if (!match && unpairedServices.length === 1) match = unpairedServices[0];
 
-        if (!match && hasCachedPairing) {
-          // Nothing new to pair: fall back to the gateway we already know (adding more accessories)
-          selectedGateway = { id: cachedGatewayId, ip: cachedIp, port: cachedPort };
-          pairingData = cachedPairingData;
-          this.log('No new unpaired HomeKit accessory found — reusing existing pairing data.');
-          return true;
-        }
-
         if (!match) {
+          // Nothing new to pair: the user is most likely adding more devices from an
+          // accessory that is already paired.
+          if (pairedGateways.length > 0) {
+            // Prefer a paired accessory that is visible right now, at its CURRENT address
+            // (it may have moved to a new IP since it was paired).
+            for (const s of services) {
+              const g = findPaired({ hapId: txtIdOf(s) });
+              const sIp = s.ip || String(s.host || '').replace(/\.local\.?$/, '');
+              if (g && sIp) {
+                return reuse(g, 'no new unpaired accessory found; using paired one seen on network', { ip: sIp, port: s.port });
+              }
+            }
+            return reuse(pairedGateways[0], 'no new unpaired Legrand/BTicino accessory found');
+          }
           if (unpairedServices.length > 1) {
             const list = unpairedServices
               .map(s => `• ${s.name || 'Unknown'} @ ${s.ip || s.host}:${s.port}`)
@@ -259,11 +363,19 @@ class LegrandDeviceDriver extends Homey.Driver {
         }
 
         // Use real IP address from addresses[], fall back to stripping .local from hostname
-        ip = match.ip || match.host.replace(/\.local\.?$/, '');
+        ip = match.ip || String(match.host || '').replace(/\.local\.?$/, '');
         port = match.port;
         gatewayId = `mdns:${ip.replace(/\./g, '_')}:${port}`;
         hapTxtId = txtIdOf(match);
+        autoPicked = true;
         this.log(`Auto-detected unpaired accessory: ${match.name} @ ${ip}:${port} (resolved from ${match.host})`);
+      }
+
+      // Already paired (stored in a Homey device)? Match by id or HAP id — the latter also
+      // catches an accessory that moved to a new IP.
+      const known = findPaired({ gatewayId, hapId: hapTxtId });
+      if (known) {
+        return reuse(known, 'already paired', { ip, port });
       }
 
       selectedGateway = { id: gatewayId, ip, port, hapId: hapTxtId };
@@ -276,17 +388,9 @@ class LegrandDeviceDriver extends Homey.Driver {
         return true;
       }
 
-      // Check if we have matching pairing data in cached devices
-      if (cachedGatewayId === gatewayId && cachedPairingData) {
-        this.log(`Reusing stored pairing data from Homey database for ${gatewayId}. Bypassing pairSetup.`);
-        pairingData = cachedPairingData;
-        this.homey.app.getGatewayConnection(gatewayId, ip, port, pairingData);
-        return true;
-      }
-
       if (!pin) {
-        // Reached the fresh-pairing path without a usable PIN (e.g. cached data exists
-        // but belongs to a different accessory) — fail with a clear message instead of pairSetup(null).
+        // Reached the fresh-pairing path without a usable PIN (e.g. an IP was entered for an
+        // accessory that is not paired yet) — fail with a clear message instead of pairSetup(null).
         throw new Error('This device requires its own HomeKit PIN. Please enter the 8-digit PIN code (e.g. 123-45-678).');
       }
 
@@ -295,6 +399,7 @@ class LegrandDeviceDriver extends Homey.Driver {
       const client = new HttpClient('com.legrand.homekit.local', ip, port);
       let timeoutTimer = null;
       try {
+
         // Wrap pairSetup with a 15s timeout (mDNS already took 5s)
         const pairPromise = client.pairSetup(pin);
         const timeoutPromise = new Promise((_, reject) => {
@@ -307,15 +412,26 @@ class LegrandDeviceDriver extends Homey.Driver {
 
         pairingData = client.getLongTermData();
         this.log('HAP pairing completed.');
+        // Back up the keys right away: if the user aborts before adding devices, the accessory
+        // is still paired to Homey and a later attempt must be able to reuse them.
+        this.homey.app.savePairing(gatewayId, {
+          ip, port, hapId: hapTxtId || hapIdOf(null, pairingData), pairingData,
+        });
         this.homey.app.getGatewayConnection(gatewayId, ip, port, pairingData);
         return true;
       } catch (err) {
         this.error('pairSetup failed:', err.message || err);
-        throw new Error(describePairSetupError(err));
+        let message = describePairSetupError(err);
+        if (autoPicked && pairedGateways.length > 0) {
+          // The PIN was tried against a NEW accessory that was auto-detected. If the user
+          // actually meant to add more devices from an already-paired gateway, tell them how.
+          message += '\nTo add more devices from an already-paired gateway, enter its IP address in the "Gateway IP" field.';
+        }
+        throw new Error(message);
       } finally {
-        clearTimeout(timeoutTimer);
+        if (timeoutTimer) clearTimeout(timeoutTimer);
         // Never leave the pair-setup socket open: it occupies one of the gateway's few HAP slots
-        Promise.resolve(client.close()).catch(() => {});
+        try { Promise.resolve(client.close()).catch(() => {}); } catch (e) { /* already closed */ }
       }
     });
 
@@ -326,6 +442,7 @@ class LegrandDeviceDriver extends Homey.Driver {
       }
 
       this.log('Retrieving bridged accessories from Legrand Gateway...');
+      let accessories;
       try {
         const connection = this.homey.app.getGatewayConnection(
           selectedGateway.id,
@@ -335,149 +452,155 @@ class LegrandDeviceDriver extends Homey.Driver {
         );
 
         const accessoriesResponse = await connection.getAccessories();
-        const accessories = accessoriesResponse.accessories || accessoriesResponse;
-
-        if (this.homey.settings.get('debugLogs')) {
-          this.log('--- ACCESSORIES DUMP ---');
-          this.log(JSON.stringify(accessories, null, 2));
-          this.log('------------------------');
-        }
-
-        if (!Array.isArray(accessories)) {
-          throw new Error('Accessories response has invalid HAP structure.');
-        }
-
-        const devicesList = [];
-
-        for (const acc of accessories) {
-          const services = acc.services || [];
-          
-          // Standalone accessories (like Smarther Thermostat) have aid = 1 but contain primary services
-          // like Thermostat (0000004A) or HeaterCooler (000000BC). Bridges have aid = 1 and only AccessoryInformation.
-          const hasPrimaryService = services.some(s => {
-            const type = s.type.toUpperCase();
-            return type.includes('00000043') || // Lightbulb
-                   type.includes('00000047') || // Outlet
-                   type.includes('00000049') || // Switch
-                   type.includes('0000008C') || // Window Covering
-                   type.includes('0000004A') || // Thermostat
-                   type.includes('000000BC');   // HeaterCooler
-          });
-
-          if (Number(acc.aid) === 1 && !hasPrimaryService) {
-            continue; // Skip the bridge node itself
-          }
-          let deviceClass = 'other';
-          let deviceCapabilities = [];
-          let primaryService = null;
-
-          // Extract name and model from AccessoryInformation service
-          const infoService = services.find(s => s.type.toUpperCase().includes('0000003E'));
-          let model = 'Bridged Device';
-          let name = `Device #${acc.aid}`;
-
-          if (infoService && infoService.characteristics) {
-            const modelChar = infoService.characteristics.find(c => c.type.toUpperCase().includes('00000021'));
-            const nameChar = infoService.characteristics.find(c => c.type.toUpperCase().includes('00000023'));
-            if (modelChar && modelChar.value) model = modelChar.value;
-            if (nameChar && nameChar.value) name = nameChar.value;
-          }
-
-          // Match primary HAP service type
-          for (const s of services) {
-            const type = s.type.toUpperCase();
-            if (type.includes('00000043')) { // Lightbulb
-              primaryService = s;
-              deviceClass = 'light';
-              deviceCapabilities = ['onoff'];
-              const chars = s.characteristics || [];
-              const hasDim = chars.some(c => c.type.toUpperCase().includes('00000008'));
-              if (hasDim) deviceCapabilities.push('dim');
-              const hasHue = chars.some(c => c.type.toUpperCase().includes('00000013'));
-              const hasSat = chars.some(c => c.type.toUpperCase().includes('0000002F'));
-              const hasTemp = chars.some(c => c.type.toUpperCase().includes('000000CE'));
-              if (hasHue && hasSat) deviceCapabilities.push('light_hue', 'light_saturation');
-              if (hasTemp) deviceCapabilities.push('light_temperature');
-              break;
-            } else if (type.includes('00000047')) { // Outlet
-              primaryService = s; deviceClass = 'socket'; deviceCapabilities = ['onoff']; break;
-            } else if (type.includes('00000049')) { // Switch
-              primaryService = s; deviceClass = 'switch'; deviceCapabilities = ['onoff']; break;
-            } else if (type.includes('0000008C')) { // Window Covering
-              primaryService = s; deviceClass = 'blinds';
-              deviceCapabilities = ['windowcoverings_set', 'windowcoverings_state']; break;
-            } else if (type.includes('00000089')) { // Stateless Programmable Switch
-              primaryService = s; deviceClass = 'sensor'; deviceCapabilities = []; break;
-            } else if (type.includes('0000004A') || type.includes('000000BC')) { // Thermostat or HeaterCooler
-              primaryService = s; deviceClass = 'thermostat'; 
-              deviceCapabilities = ['measure_temperature', 'target_temperature', 'thermostat_mode'];
-              const hasHumidity = services.some(srv => srv.type.toUpperCase().includes('00000082'));
-              if (hasHumidity) deviceCapabilities.push('measure_humidity');
-              break;
-            }
-          }
-
-          if (primaryService) {
-            const charMap = {};
-            const evIids = []; // only characteristics that actually support event notifications
-            const buttonMap = {};
-            let buttonIndex = 1;
-
-            // Gather characteristics from all services to support humidity and button mappings
-            services.forEach(srv => {
-              const isButtonService = srv.type.toUpperCase().includes('00000089');
-              let eventIid = null;
-              let labelIndex = null;
-
-              (srv.characteristics || []).forEach(c => {
-                const shortType = c.type.split('-')[0].replace(/^0+/, '').toLowerCase();
-                charMap[shortType] = c.iid;
-
-                // Subscribing to non-"ev" characteristics only produces -70406 errors from the gateway
-                if (Array.isArray(c.perms) && c.perms.includes('ev')) {
-                  evIids.push(c.iid);
-                }
-
-                if (isButtonService) {
-                  if (shortType === '73') eventIid = c.iid;
-                  if (shortType === 'cb') labelIndex = c.value; // ServiceLabelIndex (0xCB)
-                }
-              });
-
-              if (isButtonService && eventIid) {
-                const bNum = labelIndex !== null && labelIndex !== undefined ? labelIndex : buttonIndex;
-                buttonMap[eventIid] = String(bNum);
-                buttonIndex++;
-              }
-            });
-
-            devicesList.push({
-              name: name || `${model} (ID: ${acc.aid})`,
-              class: deviceClass,
-              capabilities: deviceCapabilities,
-              data: { id: `${selectedGateway.id}:${acc.aid}` },
-              store: {
-                gatewayId: selectedGateway.id,
-                hapId: selectedGateway.hapId || '',
-                aid: acc.aid,
-                ip: selectedGateway.ip,
-                port: selectedGateway.port,
-                pairingData: JSON.stringify(pairingData),
-                deviceClass,
-                charMap: JSON.stringify(charMap),
-                evIids: JSON.stringify(evIids),
-                buttonMap: JSON.stringify(buttonMap)
-              }
-            });
-          }
-        }
-
-        this.log(`Found ${devicesList.length} ready-to-add child accessories.`);
-        return devicesList;
+        accessories = accessoriesResponse.accessories || accessoriesResponse;
       } catch (err) {
         this.error('Accessory list retrieval failed:', err.message);
+        if (selectedGateway.source === 'settings') {
+          // Keys came only from the app's pairing backup (no Homey device uses them). If they no
+          // longer work, the accessory was most likely reset — forget them so the next attempt
+          // performs a fresh pairSetup with the PIN instead of failing forever.
+          this.homey.app.forgetPairing(selectedGateway.id);
+          throw new Error('The saved HomeKit pairing for this device is no longer valid (was it reset?). Please go back and pair again with the HomeKit PIN.');
+        }
         throw new Error('Could not retrieve Legrand devices. Try restarting the Gateway.');
       }
+
+      if (this.homey.settings.get('debugLogs')) {
+        this.log('--- ACCESSORIES DUMP ---');
+        this.log(JSON.stringify(accessories, null, 2));
+        this.log('------------------------');
+      }
+
+      if (!Array.isArray(accessories)) {
+        throw new Error('Accessories response has invalid HAP structure.');
+      }
+
+      const devicesList = [];
+
+      for (const acc of accessories) {
+        const services = acc.services || [];
+        const primaries = services.filter(s => primaryKindOf(s));
+
+        // Bridges have aid = 1 and only AccessoryInformation. Standalone accessories
+        // (like the Smarther thermostat) have aid = 1 but DO contain primary services.
+        if (Number(acc.aid) === 1 && primaries.length === 0) continue;
+
+        // Extract name and model from AccessoryInformation service
+        const infoService = services.find(s => hasType(s, '0000003E'));
+        let model = 'Bridged Device';
+        let name = `Device #${acc.aid}`;
+        if (infoService && infoService.characteristics) {
+          const modelChar = infoService.characteristics.find(c => hasType(c, '00000021'));
+          const nameChar = infoService.characteristics.find(c => hasType(c, '00000023'));
+          if (modelChar && modelChar.value) model = modelChar.value;
+          if (nameChar && nameChar.value) name = nameChar.value;
+        }
+
+        // One Homey device per primary service ("channel"). Multi-gang modules (double switch,
+        // double outlet, ...) expose several Lightbulb/Outlet services under ONE aid; previously
+        // their characteristics were merged into a single map where the last service won, so the
+        // Homey device controlled the wrong channel. A thermostat is always a single device.
+        let channels = [];
+        for (const s of primaries) {
+          if (primaryKindOf(s) === 'thermostat' && channels.some(c => primaryKindOf(c) === 'thermostat')) continue;
+          channels.push(s);
+        }
+        if (channels.length === 0) {
+          const buttonService = services.find(isButtonService);
+          if (buttonService) channels = [buttonService];
+        }
+        if (channels.length === 0) continue;
+
+        channels.forEach((primaryService, index) => {
+          const { deviceClass, capabilities } = describeService(primaryService, services);
+
+          // Characteristics of this channel first; other NON-channel services (info, humidity,
+          // battery, buttons) only fill in types this channel does not have. Buttons belong to
+          // the first channel only, so a press never triggers the same Flow twice.
+          const ownServices = [primaryService];
+          const extraServices = services.filter(s =>
+            !channels.includes(s) && !(index > 0 && isButtonService(s)));
+
+          const charMap = {};
+          const evIids = [];
+          const buttonMap = {};
+          let buttonIndex = 1;
+
+          const collect = (srv, fillOnly) => {
+            const isButton = isButtonService(srv);
+            let eventIid = null;
+            let labelIndex = null;
+
+            (srv.characteristics || []).forEach(c => {
+              const shortType = shortTypeOf(c);
+              if (!fillOnly || charMap[shortType] === undefined) charMap[shortType] = c.iid;
+
+              // Subscribing to non-"ev" characteristics only produces -70406 errors from the gateway
+              if (Array.isArray(c.perms) && c.perms.includes('ev') && !evIids.includes(c.iid)) {
+                evIids.push(c.iid);
+              }
+
+              if (isButton) {
+                if (shortType === '73') eventIid = c.iid;
+                if (shortType === 'cb') labelIndex = c.value; // ServiceLabelIndex (0xCB)
+              }
+            });
+
+            if (isButton && eventIid) {
+              const bNum = labelIndex !== null && labelIndex !== undefined ? labelIndex : buttonIndex;
+              buttonMap[eventIid] = String(bNum);
+              buttonIndex++;
+            }
+          };
+          ownServices.forEach(s => collect(s, false));
+          extraServices.forEach(s => collect(s, true));
+
+          // Real color temperature range of the light (mireds), so Homey's 0..1 slider maps
+          // onto what the accessory actually supports instead of a hard-coded 140-500.
+          let ctRange = null;
+          const ctChar = (primaryService.characteristics || []).find(c => hasType(c, '000000CE'));
+          if (ctChar && Number.isFinite(ctChar.minValue) && Number.isFinite(ctChar.maxValue)
+              && ctChar.maxValue > ctChar.minValue) {
+            ctRange = { min: ctChar.minValue, max: ctChar.maxValue };
+          }
+
+          // Channel name: the service's own Name characteristic if it has a distinct one
+          let deviceName = name || `${model} (ID: ${acc.aid})`;
+          if (channels.length > 1) {
+            const svcNameChar = (primaryService.characteristics || []).find(c => hasType(c, '00000023'));
+            const svcName = svcNameChar && svcNameChar.value ? String(svcNameChar.value) : null;
+            deviceName = svcName && svcName !== name ? svcName : `${deviceName} ${index + 1}`;
+          }
+
+          const store = {
+            gatewayId: selectedGateway.id,
+            hapId: selectedGateway.hapId || '',
+            aid: acc.aid,
+            serviceIid: primaryService.iid,
+            ip: selectedGateway.ip,
+            port: selectedGateway.port,
+            pairingData: JSON.stringify(pairingData),
+            deviceClass,
+            charMap: JSON.stringify(charMap),
+            evIids: JSON.stringify(evIids),
+            buttonMap: JSON.stringify(buttonMap)
+          };
+          if (ctRange) store.ctRange = JSON.stringify(ctRange);
+
+          devicesList.push({
+            name: deviceName,
+            class: deviceClass,
+            capabilities,
+            // The first channel keeps the historic id (gateway:aid) so already-added devices
+            // are recognised; further channels get the service iid appended.
+            data: { id: index === 0 ? `${selectedGateway.id}:${acc.aid}` : `${selectedGateway.id}:${acc.aid}:${primaryService.iid}` },
+            store
+          });
+        });
+      }
+
+      this.log(`Found ${devicesList.length} ready-to-add child accessories.`);
+      return devicesList;
     });
   }
 }
