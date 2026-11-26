@@ -5,7 +5,7 @@
   "description": {
     "en": "Local Apple HomeKit integration and Direct Zigbee 3.0 control for Legrand Gateways and Devices"
   },
-  "version": "2.2.0",
+  "version": "2.2.1",
   "compatibility": ">=5.0.0",
   "platforms": [
     "local"

@@ -1,6 +1,6 @@
 {
   "name": "com.legrand.homekit.local",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "description": "Local Apple HomeKit and Direct Zigbee 3.0 integration for Legrand and BTicino devices in Homey Pro",
   "main": "app.js",
   "scripts": {

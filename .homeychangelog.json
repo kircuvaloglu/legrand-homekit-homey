@@ -1,4 +1,7 @@
 {
+  "2.2.1": {
+    "en": "A gateway whose IP address changed while Homey was off is now found at its new address on startup. When the old address can't be reached, the app switches to the address Homey's network discovery reports instead of retrying the old one."
+  },
   "2.2.0": {
     "en": "Gateways that change IP address now reconnect automatically. Multi-gang modules (double switches/outlets) get one Homey device per channel. Fixed inverted color temperature, blind stop opening a closed blind, thermostat Auto shown as Off and Zigbee battery percentage. Blinds no longer jump while moving, thermostats use the device's own limits, color lights get a color/white mode, and pairing keys are kept so a gateway can be re-added without resetting HomeKit."
   },

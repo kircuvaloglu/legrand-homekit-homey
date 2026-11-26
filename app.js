@@ -844,6 +844,17 @@ class HAPGatewayConnection {
     // the first connect after an app start fails.
     this.markUnavailable(this.describeFailure(err));
 
+    // Could not reach the gateway: if mDNS discovery already knows it under another address
+    // (DHCP change), switch there right away instead of retrying the old IP with backoff.
+    if (!wasConnected) {
+      const discovered = this.app.findDiscoveredAddress(this.hapId);
+      if (discovered && (discovered.address !== this.ip || discovered.port !== Number(this.port))) {
+        diag(`[CONN ${this.gatewayId}] connect failed; discovery has ${discovered.address}:${discovered.port}`);
+        this.updateAddress(discovered.address, discovered.port);
+        return;
+      }
+    }
+
     if (this.reconnectTimer) return;
 
     // A session that was healthy for a while gets a quick retry (brief gateway hiccup).
@@ -1128,18 +1139,22 @@ class LegrandHomeKitApp extends Homey.App {
     // Setup network discovery strategy to dynamically resolve gateway IPs
     try {
       const discoveryStrategy = this.homey.discovery.getStrategy('legrand_gateway');
-      
-      // Fetch currently discovered items
+      this.discoveryStrategy = discoveryStrategy;
+
+      // Fetch currently discovered items. Connections usually don't exist yet at this point;
+      // they consult the same cache when they are created (see getGatewayConnection()).
       const currentResults = discoveryStrategy.getDiscoveryResults();
       Object.keys(currentResults).forEach((key) => {
         const result = currentResults[key];
         this.log('[Discovery] Cache hit:', result.id, result.address, result.port);
+        this.watchDiscoveryResult(result);
         this.onGatewayDiscovered(result.id, result.address, result.port);
       });
 
       // Listen for real-time discovery events
       discoveryStrategy.on('result', (result) => {
         this.log('[Discovery] Gateway found/updated:', result.id, result.address, result.port);
+        this.watchDiscoveryResult(result);
         this.onGatewayDiscovered(result.id, result.address, result.port);
       });
     } catch (err) {
@@ -1278,6 +1293,42 @@ class LegrandHomeKitApp extends Homey.App {
    * is therefore done via the hapId derived from the pairing keys — this is what
    * makes DHCP IP changes survivable without re-pairing.
    */
+  /**
+   * A known discovery result can change its address without a new 'result' event; follow it.
+   */
+  watchDiscoveryResult(result) {
+    if (!result || typeof result.on !== 'function') return;
+    this._watchedResults = this._watchedResults || new WeakSet();
+    if (this._watchedResults.has(result)) return;
+    this._watchedResults.add(result);
+    result.on('addressChanged', (updated) => {
+      const r = updated || result;
+      this.log('[Discovery] Address changed:', r.id, r.address, r.port);
+      this.onGatewayDiscovered(r.id, r.address, r.port);
+    });
+  }
+
+  /**
+   * Current address of an accessory in Homey's mDNS discovery cache, by HAP id.
+   * Returns { address, port } or null.
+   */
+  findDiscoveredAddress(hapId) {
+    if (!hapId || !this.discoveryStrategy) return null;
+    try {
+      const results = this.discoveryStrategy.getDiscoveryResults() || {};
+      const wanted = String(hapId).toLowerCase();
+      for (const result of Object.values(results)) {
+        if (result && result.id && String(result.id).toLowerCase() === wanted && result.address) {
+          this.watchDiscoveryResult(result);
+          return { address: result.address, port: Number(result.port) };
+        }
+      }
+    } catch (err) {
+      dbg('[Discovery] Cache lookup failed:', err.message);
+    }
+    return null;
+  }
+
   onGatewayDiscovered(id, address, port) {
     if (!id || !address) return;
     const idLower = String(id).toLowerCase();
@@ -1304,6 +1355,18 @@ class LegrandHomeKitApp extends Homey.App {
       }
       conn = new HAPGatewayConnection(this, key, ip, port, parsedData);
       this.gateways.set(key, conn);
+
+      // The gateway may have changed IP while Homey or the app was off; the startup discovery
+      // pass ran before this connection existed, so check the discovery cache now.
+      const discovered = this.findDiscoveredAddress(conn.hapId);
+      if (discovered && (discovered.address !== conn.ip || discovered.port !== Number(conn.port))) {
+        this.log(`[Discovery] ${key} is now at ${discovered.address}:${discovered.port} (stored ${conn.ip}:${conn.port}).`);
+        diag(`[CONN ${key}] address from discovery cache ${discovered.address}:${discovered.port} (stored ${conn.ip}:${conn.port})`);
+        conn.ip = discovered.address;
+        conn.port = discovered.port;
+        this.persistGatewayAddress(key, discovered.address, discovered.port);
+      }
+
       conn.connect().catch(err => {
         this.error(`Failed to initiate HAP connection for ${key}:`, err.message);
       });
