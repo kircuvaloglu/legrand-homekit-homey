@@ -1,4 +1,7 @@
 {
+  "2.3.0": {
+    "en": "Removed the experimental direct-Zigbee wireless switch driver: Legrand devices need the Legrand gateway during Zigbee pairing, so they could not be added to Homey this way. The app now focuses on the local HomeKit connection to the gateway. Button Flow labels are simplified to Button 1-8."
+  },
   "2.2.1": {
     "en": "A gateway whose IP address changed while Homey was off is now found at its new address on startup. When the old address can't be reached, the app switches to the address Homey's network discovery reports instead of retrying the old one."
   },

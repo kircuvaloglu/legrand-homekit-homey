@@ -14,11 +14,11 @@ Supported devices
 - Roller shutters: position (0-100%) and movement state.
 - BTicino Smarther thermostats: current temperature, target temperature, mode (off/heat/cool) and humidity.
 - Scene switches: a Flow trigger for single, double and long presses, for switches that report button events over HomeKit. Battery-powered wireless switches behind the gateway may not report presses.
-- Experimental: Legrand wireless switch (067773 / 752385) paired directly to Homey's Zigbee radio, without a gateway.
 
 Not available over HomeKit
 - Power and energy consumption of outlets.
 - Slat tilt of shutters.
+- Pairing Legrand devices directly to Homey's Zigbee radio without the gateway. They need the Legrand gateway during pairing, so the app uses the gateway's HomeKit connection instead.
 
 Setup
 1. Make sure the Legrand gateway or Smarther thermostat is connected to your Wi-Fi with the Legrand / BTicino app, and have its 8-digit HomeKit code ready. It is printed on the device, in the manual or on the box.
